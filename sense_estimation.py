@@ -53,22 +53,134 @@ def create_basis_functions(num_rows, num_cols, max_order, orthonormalize=True, s
     return basis_funct.reshape((max_order+1)**2, num_rows, num_cols)
 
 
-def sense_estimation_ls(Y, X, basis_funct, uspat):
+def _solve_normal_equations(G, RHS, reg=0.0):
+    """Solve G @ C^H = RHS (with optional Tikhonov regularization) and return C."""
+    if reg > 0.0:
+        G[np.diag_indices(G.shape[0])] += reg
+    return np.linalg.solve(G, RHS).conj().T
+
+
+def sense_estimation_ls(Y, X, basis_funct, uspat, reg=0.0):
     """
-    Estimation the sensitivity maps for MRI Reconstruction using polynomial basis functions 
-    :param data: y (undersampled kspace) [c x n x m]
-    :param X: predicted reconstruction estimate [c x n x m]
-    :param max_basis_order:
-    :return coefficients: Least squares coefficients for basis functions
+    Estimate sensitivity map polynomial coefficients for MRI reconstruction via least squares.
+
+    Solves ``min_C ||C A - Y||_F^2 + reg * ||C||_F^2`` across all coils by computing
+    the forward basis transform once, restricting to sampled k-space locations, and
+    solving the normal equations simultaneously with ``np.linalg.solve``. For 1D Cartesian
+    (or fully sampled) masks that are shared across coils, DFT unitarity (Parseval's
+    theorem) is used to eliminate the FFT along any fully sampled axis.
+
+    :param Y: Undersampled k-space data of shape ``(num_coils, sizex, sizey)``
+    :param X: Current image reconstruction estimate of shape ``(sizex, sizey)``
+    :param basis_funct: 2D polynomial basis functions of shape ``(num_coeffs, sizex, sizey)``
+    :param uspat: K-space sampling mask of shape ``(num_coils, sizex, sizey)`` or ``(sizex, sizey)``
+    :param reg: Optional non-negative Tikhonov regularization weight added to the diagonal
+        of ``A @ A^H`` (default: ``0.0``)
+    :return: Least squares coefficients for basis functions of shape ``(num_coils, num_coeffs)``
     """
+    if reg < 0.0:
+        raise ValueError("reg must be non-negative")
+
     num_coils, sizex, sizey = Y.shape
     num_coeffs = basis_funct.shape[0]
-    coeff_coils = np.zeros((num_coils, num_coeffs), dtype=complex)
+
+    if uspat.ndim == 2:
+        shared_mask = uspat
+    elif uspat.ndim == 3:
+        shared_mask = uspat[0] if (num_coils == 1 or np.all(uspat[1:] == uspat[0])) else None
+    else:
+        raise ValueError(f"uspat must be 2D or 3D, got shape {uspat.shape}")
+
+    if shared_mask is not None:
+        const_rows = np.all(shared_mask == shared_mask[0:1, :])
+        const_cols = np.all(shared_mask == shared_mask[:, 0:1])
+
+        if const_rows and const_cols:
+            # Fully sampled (constant mask across both axes): both FFTs cancel via 2D DFT unitarity.
+            w0 = shared_mask[0, 0]
+            work_dtype = np.result_type(basis_funct.dtype, X.dtype, Y.dtype, np.complex128)
+            if w0 == 0:
+                G = np.zeros((num_coeffs, num_coeffs), dtype=work_dtype)
+                RHS = np.zeros((num_coeffs, num_coils), dtype=work_dtype)
+            else:
+                Phi = basis_funct.reshape(num_coeffs, sizex * sizey)
+                abs_x2 = (X.real * X.real + X.imag * X.imag) if np.iscomplexobj(X) else (X * X)
+                Y_u = np.asarray(np.fft.ifftshift(Y, axes=(1, 2)), dtype=work_dtype)
+                Y_tilde = np.fft.ifft2(Y_u, axes=(1, 2))
+                Z = (X[np.newaxis, :, :] * Y_tilde.conj()).reshape(num_coils, sizex * sizey)
+                scale = float(sizex * sizey)
+                G = (scale * (abs(w0) ** 2)) * ((Phi * abs_x2.ravel()) @ Phi.conj().T)
+                RHS = (scale * w0) * (Phi @ Z.T)
+        elif const_rows:
+            # 1D Cartesian mask fully sampled along rows (axis 1): skip the axis-1 FFT via DFT unitarity.
+            B = basis_funct * X[np.newaxis, :, :]
+            w_u = np.fft.ifftshift(shared_mask[0, :])
+            sampled = w_u != 0
+            w = w_u[sampled]
+            A = np.compress(sampled, np.fft.fft(B, axis=2), axis=2)
+            if not np.all(w == 1):
+                A = A * w[np.newaxis, np.newaxis, :]
+            A = A.reshape(num_coeffs, sizex * w.size)
+            work_dtype = np.result_type(A.dtype, Y.dtype)
+            Y_sub = np.asarray(
+                np.compress(sampled, np.fft.ifftshift(Y, axes=(1, 2)), axis=2),
+                dtype=work_dtype,
+            )
+            Y_tilde = np.fft.ifft(Y_sub, axis=1).reshape(num_coils, sizex * w.size)
+            scale = float(sizex)
+            G = scale * (A @ A.conj().T)
+            RHS = scale * (A @ Y_tilde.conj().T)
+        elif const_cols:
+            # 1D Cartesian mask fully sampled along cols (axis 2): skip the axis-2 FFT via DFT unitarity.
+            B = basis_funct * X[np.newaxis, :, :]
+            w_u = np.fft.ifftshift(shared_mask[:, 0])
+            sampled = w_u != 0
+            w = w_u[sampled]
+            A = np.compress(sampled, np.fft.fft(B, axis=1), axis=1)
+            if not np.all(w == 1):
+                A = A * w[np.newaxis, :, np.newaxis]
+            A = A.reshape(num_coeffs, w.size * sizey)
+            work_dtype = np.result_type(A.dtype, Y.dtype)
+            Y_sub = np.asarray(
+                np.compress(sampled, np.fft.ifftshift(Y, axes=(1, 2)), axis=1),
+                dtype=work_dtype,
+            )
+            Y_tilde = np.fft.ifft(Y_sub, axis=2).reshape(num_coils, w.size * sizey)
+            scale = float(sizey)
+            G = scale * (A @ A.conj().T)
+            RHS = scale * (A @ Y_tilde.conj().T)
+        else:
+            # General 2D shared mask: compute 2D FFT once and restrict to sampled k-space points.
+            B = basis_funct * X[np.newaxis, :, :]
+            mask_u = np.fft.ifftshift(shared_mask)
+            sampled = mask_u != 0
+            w = mask_u[sampled]
+            A = np.fft.fft2(B, axes=(1, 2))[:, sampled]
+            if not np.all(w == 1):
+                A = A * w[np.newaxis, :]
+            Y_s = np.fft.ifftshift(Y, axes=(1, 2))[:, sampled]
+            G = A @ A.conj().T
+            RHS = A @ Y_s.conj().T
+
+        return _solve_normal_equations(G, RHS, reg=reg).astype(np.complex128, copy=False)
+
+    # Fallback when sampling masks differ across coils: compute 2D FFT once and solve per coil.
+    B = basis_funct * X[np.newaxis, :, :]
+    F_B = np.fft.fft2(B, axes=(1, 2))
+    Y_u = np.fft.ifftshift(Y, axes=(1, 2))
+    uspat_u = np.fft.ifftshift(uspat, axes=(1, 2))
+    coeff_coils = np.zeros((num_coils, num_coeffs), dtype=np.complex128)
 
     for i in range(num_coils):
-        Y_i = Y[i].reshape(sizex*sizey)
-        A_i = (uspat[i, np.newaxis] * np.fft.fftshift(np.fft.fft2(basis_funct[:,:,:] * X[np.newaxis, :, :], axes=(1, 2)), axes=(1, 2))).reshape(num_coeffs, sizex*sizey)
-        coeff_coils[i,:] = np.matmul(np.matmul(Y_i, np.transpose(np.conjugate(A_i))), np.linalg.inv(np.matmul(A_i, np.transpose(np.conjugate(A_i)))))
+        mask_u = uspat_u[i]
+        sampled = mask_u != 0
+        w = mask_u[sampled]
+        A_i = F_B[:, sampled]
+        if not np.all(w == 1):
+            A_i = A_i * w[np.newaxis, :]
+        G_i = A_i @ A_i.conj().T
+        rhs_i = A_i @ Y_u[i, sampled].conj()
+        coeff_coils[i, :] = _solve_normal_equations(G_i, rhs_i, reg=reg)
 
     return coeff_coils
 
