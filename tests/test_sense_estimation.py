@@ -173,3 +173,24 @@ def test_matches_reference_on_fastmri_testdata():
     assert got.dtype == np.complex128
     rel_err = np.linalg.norm(got - ref) / np.linalg.norm(ref)
     assert rel_err < 1e-12
+
+
+@pytest.mark.parametrize("mask_kind", ["shared_3d", "shared_2d", "per_coil"])
+@pytest.mark.parametrize("reg", [0.0, 1e-3])
+def test_pytorch_sense_estimation_matches_numpy(mask_kind, reg):
+    pytest.importorskip("torch")
+    from sense_estimation import pytorch_sense_estimation_ls
+
+    num_coils, rows, cols = 4, 16, 12
+    Y, X, basis, rng = _make_problem(seed=101, num_coils=num_coils, rows=rows, cols=cols, max_order=2)
+    if mask_kind == "shared_3d":
+        uspat, _ = generate_US_pattern((num_coils, rows, cols), R=4)
+    elif mask_kind == "shared_2d":
+        uspat = generate_US_pattern((num_coils, rows, cols), R=4)[0][0]
+    else:
+        uspat = (rng.random((num_coils, rows, cols)) < 0.6).astype(np.float32)
+
+    ref = sense_estimation_ls(Y, X, basis, uspat, reg=reg)
+    got = pytorch_sense_estimation_ls(Y, X, basis, uspat, device="cpu", reg=reg)
+    assert got.shape == ref.shape
+    assert np.linalg.norm(got - ref) / np.linalg.norm(ref) < 1e-13

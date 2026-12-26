@@ -205,48 +205,108 @@ def pytorch_UFT(x, uspat, sensmaps):
     )
 
 
-def pytorch_sense_estimation_ls(Y, X, basis_funct, uspat, device="cpu"):
+def pytorch_sense_estimation_ls(Y, X, basis_funct, uspat, device="cpu", reg=0.0):
     """
-    Estimation the sensitivity maps for MRI Reconstruction using polynomial basis functions. Implemented with pytorch and GPU accelerated Least squares solution. 
-    :param Y: undersampled kspace [c x n x m]
-    :param X: predicted reconstruction estimate [n x m]
-    :param basis_funct: polynomial basis functions [num_coeffs x n x m]
-    :param uspat: undersampling mask [c x n x m] or [n x m]
-    :param device: torch device string or torch.device (default: "cpu")
-    :return coefficients: Least squares coefficients for basis functions
+    Estimate sensitivity map polynomial coefficients using PyTorch and GPU/CPU batched least squares.
+
+    :param Y: Undersampled k-space data of shape ``(num_coils, sizex, sizey)``
+    :param X: Current image reconstruction estimate of shape ``(sizex, sizey)``
+    :param basis_funct: 2D polynomial basis functions of shape ``(num_coeffs, sizex, sizey)``
+    :param uspat: K-space sampling mask of shape ``(num_coils, sizex, sizey)`` or ``(sizex, sizey)``
+    :param device: PyTorch device string or ``torch.device`` (default: ``"cpu"``)
+    :param reg: Optional non-negative Tikhonov regularization weight (default: ``0.0``)
+    :return: Least squares coefficients for basis functions of shape ``(num_coils, num_coeffs)``
     """
     if torch is None:
         raise ImportError("PyTorch is required to use pytorch_sense_estimation_ls.")
+    if reg < 0.0:
+        raise ValueError("reg must be non-negative")
 
     y_tensor = torch.as_tensor(Y, device=device)
     x_tensor = torch.as_tensor(X, device=device)
-    complex_dtype = torch.promote_types(y_tensor.dtype, x_tensor.dtype)
-    if not complex_dtype.is_complex:
-        complex_dtype = torch.cdouble
+    basis_tensor = torch.as_tensor(basis_funct, device=device)
+    uspat_tensor = torch.as_tensor(uspat, device=device)
+
+    if uspat_tensor.ndim not in (2, 3):
+        raise ValueError(f"uspat must be 2D or 3D, got shape {tuple(uspat_tensor.shape)}")
+
+    promoted = torch.promote_types(
+        torch.promote_types(y_tensor.dtype, x_tensor.dtype),
+        basis_tensor.dtype,
+    )
+    if uspat_tensor.is_complex():
+        promoted = torch.promote_types(promoted, uspat_tensor.dtype)
+    complex_dtype = (
+        torch.cdouble
+        if promoted in (torch.float64, torch.cdouble) or not promoted.is_complex
+        else torch.cfloat
+    )
     real_dtype = torch.float64 if complex_dtype == torch.cdouble else torch.float32
 
     y_tensor = y_tensor.to(dtype=complex_dtype)
     x_tensor = x_tensor.to(dtype=complex_dtype)
-    basis_tensor = torch.as_tensor(basis_funct, device=device)
     basis_tensor = basis_tensor.to(
         dtype=complex_dtype if basis_tensor.is_complex() else real_dtype
     )
-    uspat_tensor = torch.as_tensor(uspat, device=device, dtype=real_dtype)
+    uspat_tensor = uspat_tensor.to(
+        dtype=complex_dtype if uspat_tensor.is_complex() else real_dtype
+    )
 
     num_coils, sizex, sizey = y_tensor.shape
     num_coeffs = basis_tensor.shape[0]
+
+    if uspat_tensor.ndim == 2:
+        shared_mask = uspat_tensor
+    else:
+        shared_mask = (
+            uspat_tensor[0]
+            if (
+                num_coils == 1
+                or torch.equal(
+                    uspat_tensor[1:],
+                    uspat_tensor[0:1].expand_as(uspat_tensor[1:]),
+                )
+            )
+            else None
+        )
+
+    # Compute forward FFT of basis * X once across all coils
+    ksp_basis = torch.fft.fftshift(
+        torch.fft.fft2(basis_tensor * x_tensor.unsqueeze(0), dim=(1, 2)),
+        dim=(1, 2),
+    ).reshape(num_coeffs, sizex * sizey)
+    y_flat = y_tensor.reshape(num_coils, sizex * sizey)
+    reg_eye = (
+        reg * torch.eye(num_coeffs, dtype=complex_dtype, device=y_tensor.device)
+        if reg > 0.0
+        else None
+    )
+
+    if shared_mask is not None:
+        mask_flat = shared_mask.reshape(sizex * sizey)
+        sampled = mask_flat != 0
+        w = mask_flat[sampled]
+        A = ksp_basis[:, sampled] * w.unsqueeze(0)
+        Y_sub = y_flat[:, sampled]
+        gram = torch.matmul(A, torch.conj(A).T)
+        if reg_eye is not None:
+            gram = gram + reg_eye
+        rhs = torch.matmul(A, torch.conj(Y_sub).T)
+        coeff_coils = torch.conj(torch.linalg.solve(gram, rhs)).T
+        return coeff_coils.detach().resolve_conj().cpu().numpy()
 
     coeff_coils = torch.zeros(
         (num_coils, num_coeffs), dtype=complex_dtype, device=y_tensor.device
     )
     for i in range(num_coils):
-        y_i = y_tensor[i, :, :].reshape(sizex * sizey)
-        uspat_i = uspat_tensor[i] if uspat_tensor.ndim == 3 else uspat_tensor
-        A_i = pytorch_UFT(x_tensor, uspat_i, basis_tensor).reshape(
-            num_coeffs, sizex * sizey
-        )
+        mask_flat = uspat_tensor[i].reshape(sizex * sizey)
+        sampled = mask_flat != 0
+        w = mask_flat[sampled]
+        A_i = ksp_basis[:, sampled] * w.unsqueeze(0)
         gram = torch.matmul(A_i, torch.conj(A_i).T)
-        rhs = torch.matmul(A_i, torch.conj(y_i).unsqueeze(-1))
+        if reg_eye is not None:
+            gram = gram + reg_eye
+        rhs = torch.matmul(A_i, torch.conj(y_flat[i, sampled]).unsqueeze(-1))
         coeff_coils[i, :] = torch.conj(torch.linalg.solve(gram, rhs).squeeze(-1))
 
     return coeff_coils.detach().cpu().numpy()
