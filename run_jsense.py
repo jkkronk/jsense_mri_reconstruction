@@ -1,15 +1,18 @@
 import argparse
-from utils import evaluate_metrics, generate_US_pattern
-import numpy as np
+import os
+import pickle
+
 import h5py
+import numpy as np
 import sigpy as sp
 import sigpy.mri as mr
+
 from sense_estimation import (
     create_basis_functions,
     pytorch_sense_estimation_ls,
     sense_estimation_ls,
 )
-import pickle
+from utils import evaluate_metrics, generate_US_pattern
 
 
 def load_slice_data(path, sli=0):
@@ -131,19 +134,141 @@ def format_metrics(metrics):
   )
 
 
-if __name__ == "__main__":
-  parser = argparse.ArgumentParser(prog='run_jsense.py')
-  parser.add_argument('--path', type=str, default='data/testdata.h5', help='Full path to h5 file for reconstruction') 
+def save_comparison_plot(
+    output_path,
+    gt_img,
+    zf_img,
+    rec_sense,
+    rec_jsense,
+    us_pat,
+    mask=None,
+    R=4,
+):
+  """Save a 2x4 visual comparison of reconstructions, k-space mask, and 5x error maps."""
+  import matplotlib
+  matplotlib.use('Agg')
+  import matplotlib.pyplot as plt
+
+  out_dir = os.path.dirname(os.path.abspath(output_path))
+  if out_dir:
+    os.makedirs(out_dir, exist_ok=True)
+
+  gt_mag = np.abs(gt_img)
+  zf_mag = np.abs(zf_img)
+  sense_mag = np.abs(rec_sense)
+  jsense_mag = np.abs(rec_jsense)
+
+  if mask is not None and not np.all(mask):
+    mask_bool = mask.astype(bool)
+    gt_disp = mask_bool * gt_mag
+    zf_disp = mask_bool * zf_mag
+    sense_disp = mask_bool * sense_mag
+    jsense_disp = mask_bool * jsense_mag
+    rows_idx, cols_idx = np.where(mask_bool)
+    margin = 16
+    r0 = max(int(rows_idx.min()) - margin, 0)
+    r1 = min(int(rows_idx.max()) + margin + 1, gt_mag.shape[0])
+    c0 = max(int(cols_idx.min()) - margin, 0)
+    c1 = min(int(cols_idx.max()) + margin + 1, gt_mag.shape[1])
+  else:
+    gt_disp, zf_disp, sense_disp, jsense_disp = gt_mag, zf_mag, sense_mag, jsense_mag
+    r0, r1 = 0, gt_mag.shape[0]
+    c0, c1 = 0, gt_mag.shape[1]
+
+  m_zf = evaluate_metrics(zf_mag, gt_mag, mask=mask)
+  m_sense = evaluate_metrics(sense_mag, gt_mag, mask=mask)
+  m_jsense = evaluate_metrics(jsense_mag, gt_mag, mask=mask)
+
+  gt_crop = gt_disp[r0:r1, c0:c1]
+  zf_crop = zf_disp[r0:r1, c0:c1]
+  sense_crop = sense_disp[r0:r1, c0:c1]
+  jsense_crop = jsense_disp[r0:r1, c0:c1]
+
+  nonzero_gt = gt_crop[gt_crop > 0]
+  vmax = float(np.percentile(nonzero_gt, 99.5)) if nonzero_gt.size > 0 else float(np.max(gt_crop) or 1.0)
+  err_vmax = vmax / 5.0
+
+  fig, axes = plt.subplots(2, 4, figsize=(16.5, 8.6), facecolor='white')
+  recons = [
+      ('Ground Truth (RSS)', gt_crop, None),
+      (f'Zero-Filled (R={R})', zf_crop, m_zf),
+      ('ESPIRiT + CG-SENSE', sense_crop, m_sense),
+      ('JSENSE (Joint Recon)', jsense_crop, m_jsense),
+  ]
+
+  for col, (title, img_panel, m) in enumerate(recons):
+    ax = axes[0, col]
+    ax.imshow(img_panel, cmap='gray', vmin=0.0, vmax=vmax)
+    ax.set_title(title, fontsize=11.5, fontweight='bold', pad=20 if m is not None else 10)
+    if m is not None:
+      subtitle = f"NMSE: {m['nmse']:.4f} | PSNR: {m['psnr']:.2f} dB | SSIM: {m['ssim']:.4f}"
+      ax.text(
+          0.5,
+          1.015,
+          subtitle,
+          transform=ax.transAxes,
+          ha='center',
+          va='bottom',
+          fontsize=8.8,
+          color='#333333',
+      )
+    ax.axis('off')
+
+  mask_2d = us_pat[0] if us_pat.ndim == 3 else us_pat
+  axes[1, 0].imshow(mask_2d, cmap='gray', vmin=0.0, vmax=1.0, aspect='auto')
+  sampled_pct = 100.0 * float(np.mean(mask_2d > 0))
+  axes[1, 0].set_title(
+      f"k-Space Sampling Mask\nR={R} ({sampled_pct:.1f}% sampled)",
+      fontsize=10.5,
+      fontweight='bold',
+      pad=8,
+  )
+  axes[1, 0].set_xlabel('Phase Encoding ($k_y$)', fontsize=9)
+  axes[1, 0].set_ylabel('Readout ($k_x$)', fontsize=9)
+
+  errors = [
+      ('Zero-Filled |Error| (5×)', np.abs(zf_crop - gt_crop)),
+      ('CG-SENSE |Error| (5×)', np.abs(sense_crop - gt_crop)),
+      ('JSENSE |Error| (5×)', np.abs(jsense_crop - gt_crop)),
+  ]
+  last_im = None
+  for idx, (err_title, err_panel) in enumerate(errors, start=1):
+    ax = axes[1, idx]
+    last_im = ax.imshow(err_panel, cmap='inferno', vmin=0.0, vmax=err_vmax)
+    ax.set_title(err_title, fontsize=10.5, fontweight='bold', pad=8)
+    ax.axis('off')
+
+  fig.subplots_adjust(left=0.04, right=0.92, top=0.91, bottom=0.06, wspace=0.18, hspace=0.24)
+  cbar_ax = fig.add_axes([0.935, 0.08, 0.013, 0.36])
+  cbar = fig.colorbar(last_im, cax=cbar_ax)
+  cbar.set_label('Absolute Error (5× scale)', fontsize=9.5)
+
+  fig.savefig(output_path, dpi=180, bbox_inches='tight')
+  plt.close(fig)
+
+
+def build_parser():
+  parser = argparse.ArgumentParser(
+      prog='run_jsense.py',
+      description='Joint Image Reconstruction and Sensitivity Estimation in SENSE (JSENSE)',
+  )
+  parser.add_argument('--path', type=str, default='data/testdata.h5', help='Full path to h5 file for reconstruction')
   parser.add_argument('--slice', type=int, default=0, help='Slice index to reconstruct (default: 0)')
   parser.add_argument('--usfact', type=int, default=4, help='Undersampling factor (default: 4)')
   parser.add_argument('--basis_order', type=int, default=8, help='Polynomial basis max order (default: 8)')
   parser.add_argument('--num_iter', type=int, default=10, help='Number of outer JSENSE iterations (default: 10)')
   parser.add_argument('--cg_iter', type=int, default=10, help='Inner CG-SENSE iterations per image update (default: 10)')
-  parser.add_argument('--lamda', type=float, default=1e-2, help='L2 regularization parameter for CG-SENSE (default: 1e-2)')
+  parser.add_argument('--lamda', type=float, default=2e-2, help='L2 regularization parameter for CG-SENSE (default: 2e-2)')
   parser.add_argument('--use_pytorch', action='store_true', help='Use PyTorch least-squares solver for sensitivity estimation')
   parser.add_argument('--device', type=str, default=None, help='PyTorch device when --use_pytorch is set (default: cuda if available, else cpu)')
+  parser.add_argument('--save_plot', type=str, default=None, help='Optional path to save side-by-side PNG comparison figure')
+  parser.add_argument('--save_npz', type=str, default=None, help='Optional path to save reconstructions and sensitivity maps as .npz')
+  return parser
 
-  args = parser.parse_args()
+
+def main(argv=None):
+  parser = build_parser()
+  args = parser.parse_args(argv)
   path = args.path
   sli = args.slice
   R = args.usfact
@@ -162,23 +287,38 @@ if __name__ == "__main__":
   print('______JSENSE RECONSTRUCTION______')
   print('PATH: ', path, '   SLICE: ', sli, '    Under sample factor: ', R, '    Iterations: ', num_iter)
 
-  ## OPEN DATA 
+  ## OPEN DATA
   ksp_sli, mask = load_slice_data(path, sli)
 
-  img_sli = np.fft.ifftshift(np.fft.ifft2(np.fft.ifftshift(ksp_sli, axes=(1,2)), axes=(1,2)), axes=(1,2)) # Change to normal view
-  gt_img = np.sqrt(np.sum(np.square(np.abs(img_sli.copy())), axis=0))  # Save rss ground truth 
-  ksp_sli = np.fft.fftshift(np.fft.fft2(img_sli, axes=(1,2)), axes=(1,2)) # Create kspace data
-  num_coils, rows, cols = ksp_sli.shape 
-  
-  # Create and apply US pattern
-  us_pat, num_low_freqs = generate_US_pattern(ksp_sli.shape, R=R) 
-  us_ksp = us_pat * ksp_sli
+  img_sli = np.fft.ifftshift(np.fft.ifft2(np.fft.ifftshift(ksp_sli, axes=(1, 2)), axes=(1, 2)), axes=(1, 2))  # Change to normal view
+  gt_img = np.sqrt(np.sum(np.square(np.abs(img_sli.copy())), axis=0))  # Save rss ground truth
+  ksp_sli = np.fft.fftshift(np.fft.fft2(img_sli, axes=(1, 2)), axes=(1, 2))  # Create kspace data
+  num_coils, rows, cols = ksp_sli.shape
 
-  # Estimate initial sensemaps using Espirit 
-  est_sensemap = np.fft.fftshift(mr.app.EspiritCalib(us_ksp, 
-    calib_width=num_low_freqs, thresh=0.02, kernel_width=6, crop=0.01, max_iter=100, 
-    show_pbar=False).run(),axes=(1, 2))
-  est_sensemap = normalize_sensemap(est_sensemap)
+  # Create and apply US pattern
+  us_pat, num_low_freqs = generate_US_pattern(ksp_sli.shape, R=R)
+  us_ksp = us_pat * ksp_sli
+  zf_img = np.sqrt(
+      np.sum(
+          np.square(np.abs(np.fft.ifft2(np.fft.ifftshift(us_ksp, axes=(1, 2)), axes=(1, 2)))),
+          axis=0,
+      )
+  )
+
+  # Estimate initial sensemaps using Espirit
+  espirit_sensemap = np.fft.fftshift(
+      mr.app.EspiritCalib(
+          us_ksp,
+          calib_width=num_low_freqs,
+          thresh=0.02,
+          kernel_width=6,
+          crop=0.01,
+          max_iter=100,
+          show_pbar=False,
+      ).run(),
+      axes=(1, 2),
+  )
+  est_sensemap = normalize_sensemap(espirit_sensemap)
 
   # Sense Reconstruction for evaluation (CG-SENSE baseline)
   print('SENSE RECONSTRUCTION')
@@ -237,3 +377,36 @@ if __name__ == "__main__":
 
   with open('rec_JSENSE', 'wb') as f:
     pickle.dump(rec_jsense, f)
+
+  if args.save_npz:
+    npz_dir = os.path.dirname(os.path.abspath(args.save_npz))
+    if npz_dir:
+      os.makedirs(npz_dir, exist_ok=True)
+    np.savez_compressed(
+        args.save_npz,
+        gt_img=gt_img,
+        zf_img=zf_img,
+        rec_sense=rec_sense,
+        rec_jsense=rec_jsense,
+        sensemap_jsense=est_sensemap,
+        mask=mask,
+        us_pat=us_pat,
+    )
+    print(f'Archive saved as: {args.save_npz}')
+
+  if args.save_plot:
+    save_comparison_plot(
+        args.save_plot,
+        gt_img=gt_img,
+        zf_img=zf_img,
+        rec_sense=rec_sense,
+        rec_jsense=rec_jsense,
+        us_pat=us_pat,
+        mask=mask,
+        R=R,
+    )
+    print(f'Comparison plot saved as: {args.save_plot}')
+
+
+if __name__ == "__main__":
+  main()

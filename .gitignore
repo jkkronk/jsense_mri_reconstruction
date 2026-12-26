@@ -1,2 +1,26 @@
+# Reconstruction outputs
 rec_SENSE
 rec_JSENSE
+*.npz
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments & caches
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / IDE files
+.DS_Store
+.idea/
+.vscode/

@@ -4,22 +4,17 @@ import numpy as np
 from scipy.ndimage import uniform_filter
 
 def choose_acceleration(seed, R):
-    rng = np.random.RandomState()
-    rng.seed(seed)
-    if R == 2:
-        center_fraction = 0.16
-    elif R == 3:
-        center_fraction = 0.12
-    elif R == 4:
-        center_fraction = 0.08
-    elif R == 8:
-        center_fraction = 0.04
-    else:
-        print('EXIT: Undersampling ratio not implemented____')
-        exit()
-
-    acceleration = R
-    return center_fraction, acceleration
+    center_fractions = {
+        2: 0.16,
+        3: 0.12,
+        4: 0.08,
+        8: 0.04,
+    }
+    if R not in center_fractions:
+        raise ValueError(
+            f"Unsupported undersampling factor R={R}. Supported values: {sorted(center_fractions)}."
+        )
+    return center_fractions[R], R
 
 def generate_US_pattern(shape, R=4 ,seed=1):
         """

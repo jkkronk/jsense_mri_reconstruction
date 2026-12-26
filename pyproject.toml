@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jsense-mri-reconstruction"
+version = "0.2.0"
+description = "NumPy and PyTorch implementation of JSENSE joint MRI image and coil sensitivity reconstruction"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [
+    { name = "Jonatan Kronander" },
+]
+keywords = [
+    "mri",
+    "reconstruction",
+    "jsense",
+    "sense",
+    "parallel-imaging",
+    "fastmri",
+    "numpy",
+    "pytorch",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "h5py>=3.1.0",
+    "matplotlib>=3.5.0",
+    "numpy>=1.21.0",
+    "scipy>=1.7.0",
+    "sigpy>=0.1.21",
+]
+
+[project.optional-dependencies]
+pytorch = [
+    "torch>=1.10.0",
+]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/jkkronk/jsense_mri_reconstruction"
+Repository = "https://github.com/jkkronk/jsense_mri_reconstruction"
+Issues = "https://github.com/jkkronk/jsense_mri_reconstruction/issues"
+
+[project.scripts]
+jsense-recon = "run_jsense:main"
+
+[tool.setuptools]
+py-modules = ["run_jsense", "sense_estimation", "utils"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
