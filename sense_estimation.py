@@ -1,5 +1,10 @@
 import numpy as np
 
+try:
+    import torch
+except ImportError:
+    torch = None
+
 def normalize_basis(basis_funct):
     # Code from Melanie Gaillochet https://github.com/Minimel/MasterThesis_MRI_Reconstruction
     """
@@ -70,86 +75,66 @@ def sense_estimation_ls(Y, X, basis_funct, uspat):
 
 # Pytorch implementation
 
-def complex_inverse(ctensor, ntry=5) -> "ComplexTensor":
-    # Code from https://github.com/kamo-naoyuki/pytorch_complex/blob/b6f82d076f8e6ad035e8573a007c467391d646ff/torch_complex/tensor.py
-    # m x n x n
-    in_size = ctensor.size()
-    a = ctensor.view(-1, ctensor.size(-1), ctensor.size(-1))
-    # see "The Matrix Cookbook" (http://www2.imm.dtu.dk/pubdb/p.php?3274)
-    # "Section 4.3"
-    for i in range(ntry):
-        t = i * 0.1
+def complex_inverse(ctensor, ntry=5):
+    if torch is None:
+        raise ImportError("PyTorch is required to use complex_inverse.")
+    return torch.linalg.inv(ctensor)
 
-        e = a.real + t * a.imag
-        f = a.imag - t * a.real
-
-        try:
-            x = torch.matmul(f, e.inverse())
-            z = (e + torch.matmul(x, f)).inverse()
-        except Exception:
-            if i == ntry - 1:
-                raise
-            continue
-
-        if t != 0.0:
-            eye = torch.eye(
-                a.real.size(-1), dtype=a.real.dtype, device=a.real.device
-            )[None]
-            o_real = torch.matmul(z, (eye - t * x))
-            o_imag = -torch.matmul(z, (t * eye + x))
-        else:
-            o_real = z
-            o_imag = -torch.matmul(z, x)
-
-        o = torch.complex(o_real, o_imag, device=a.real.device)
-        return o.view(*in_size)
 
 def pytorch_UFT(x, uspat, sensmaps):
-    # inp: [nx, ny], [nx, ny]
-    # out: [nx, ny, ns]
-    return uspat[:, :].unsqueeze(0) * fftshift(torch.fft.fftn(sensmaps * x[:, :].unsqueeze(0), dim=(1, 2)), dim=(1, 2))
+    # inp: x [nx, ny], uspat [nx, ny] or [1, nx, ny], sensmaps [ns, nx, ny]
+    # out: [ns, nx, ny]
+    if torch is None:
+        raise ImportError("PyTorch is required to use pytorch_UFT.")
+    mask = uspat.unsqueeze(0) if uspat.ndim == 2 else uspat
+    return mask * torch.fft.fftshift(
+        torch.fft.fft2(sensmaps * x.unsqueeze(0), dim=(1, 2)),
+        dim=(1, 2),
+    )
 
-def pytorch_sense_estimation_ls(Y, X, basis_funct, uspat, device):
+
+def pytorch_sense_estimation_ls(Y, X, basis_funct, uspat, device="cpu"):
     """
     Estimation the sensitivity maps for MRI Reconstruction using polynomial basis functions. Implemented with pytorch and GPU accelerated Least squares solution. 
-    :param data: y (undersampled kspace) [c x n x m]
-    :param X: predicted reconstruction estimate [c x n x m]
-    :param max_basis_order:
+    :param Y: undersampled kspace [c x n x m]
+    :param X: predicted reconstruction estimate [n x m]
+    :param basis_funct: polynomial basis functions [num_coeffs x n x m]
+    :param uspat: undersampling mask [c x n x m] or [n x m]
+    :param device: torch device string or torch.device (default: "cpu")
     :return coefficients: Least squares coefficients for basis functions
     """
+    if torch is None:
+        raise ImportError("PyTorch is required to use pytorch_sense_estimation_ls.")
 
-    Y = torch.from_numpy(Y).to(device)
-    X = torch.from_numpy(X).to(device)
-    basis_funct = torch.from_numpy(basis_funct).to(device)
-    uspat = torch.from_numpy(uspat).to(device)
+    y_tensor = torch.as_tensor(Y, device=device)
+    x_tensor = torch.as_tensor(X, device=device)
+    complex_dtype = torch.promote_types(y_tensor.dtype, x_tensor.dtype)
+    if not complex_dtype.is_complex:
+        complex_dtype = torch.cdouble
+    real_dtype = torch.float64 if complex_dtype == torch.cdouble else torch.float32
 
-    num_coils, sizex, sizey = y.shape
-    num_coeffs = basis_funct.shape[1]
+    y_tensor = y_tensor.to(dtype=complex_dtype)
+    x_tensor = x_tensor.to(dtype=complex_dtype)
+    basis_tensor = torch.as_tensor(basis_funct, device=device)
+    basis_tensor = basis_tensor.to(
+        dtype=complex_dtype if basis_tensor.is_complex() else real_dtype
+    )
+    uspat_tensor = torch.as_tensor(uspat, device=device, dtype=real_dtype)
 
-    coeff_coils = torch.zeros((num_coils, num_coeffs), dtype=torch.cfloat, device=y.real.device)
-    # XA - Y = 0
+    num_coils, sizex, sizey = y_tensor.shape
+    num_coeffs = basis_tensor.shape[0]
+
+    coeff_coils = torch.zeros(
+        (num_coils, num_coeffs), dtype=complex_dtype, device=y_tensor.device
+    )
     for i in range(num_coils):
-        Y = y[i,:,:].reshape(sizex*sizey) 
-        A = pytorch_UFT(X, uspat, basis_funct[i,:,:,:]).reshape(num_coeffs, sizex*sizey) 
-        coeff = torch.matmul(torch.matmul(Y, torch.transpose(torch.conj(A), 0, 1)), complex_inverse(torch.matmul(A, torch.transpose(torch.conj(A), 0, 1))))
-        coeff_coils[i,:] = coeff
+        y_i = y_tensor[i, :, :].reshape(sizex * sizey)
+        uspat_i = uspat_tensor[i] if uspat_tensor.ndim == 3 else uspat_tensor
+        A_i = pytorch_UFT(x_tensor, uspat_i, basis_tensor).reshape(
+            num_coeffs, sizex * sizey
+        )
+        gram = torch.matmul(A_i, torch.conj(A_i).T)
+        rhs = torch.matmul(A_i, torch.conj(y_i).unsqueeze(-1))
+        coeff_coils[i, :] = torch.conj(torch.linalg.solve(gram, rhs).squeeze(-1))
 
     return coeff_coils.detach().cpu().numpy()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
